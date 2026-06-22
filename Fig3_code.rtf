@@ -1,0 +1,498 @@
+{\rtf1\ansi\ansicpg1252\cocoartf2868
+\cocoatextscaling0\cocoaplatform0{\fonttbl\f0\fswiss\fcharset0 Helvetica;}
+{\colortbl;\red255\green255\blue255;}
+{\*\expandedcolortbl;;}
+\paperw11900\paperh16840\margl1440\margr1440\vieww19020\viewh12960\viewkind0
+\pard\tx720\tx1440\tx2160\tx2880\tx3600\tx4320\tx5040\tx5760\tx6480\tx7200\tx7920\tx8640\pardirnatural\partightenfactor0
+
+\f0\fs24 \cf0 import os\
+import numpy as np\
+import gymnasium as gym\
+from gymnasium import spaces\
+import matplotlib.pyplot as plt\
+\
+from stable_baselines3 import PPO\
+from stable_baselines3.common.monitor import Monitor\
+from scipy.stats import ttest_rel\
+\
+# ============================================================\
+# GLOBAL STYLE (publication-oriented)\
+# ============================================================\
+\
+plt.rcParams.update(\{\
+    "font.size": 10,\
+    "axes.titlesize": 11,\
+    "axes.labelsize": 10,\
+    "xtick.labelsize": 9,\
+    "ytick.labelsize": 9,\
+    "legend.fontsize": 9,\
+    "figure.titlesize": 12,\
+    "pdf.fonttype": 42,\
+    "ps.fonttype": 42,\
+    "font.family": "sans-serif"\
+\})\
+\
+# ============================================================\
+# CONSTANTS\
+# ============================================================\
+\
+N_CELLS = 128\
+MAX_STEPS = 30\
+TRAIN_TIMESTEPS = 30000\
+EVAL_EPISODES = 50\
+\
+LOC_LN = 0\
+LOC_BLOOD = 1\
+LOC_TISSUE = 2\
+\
+NAIVE = 0\
+EFFECTOR = 1\
+CENTRAL_MEMORY = 2\
+EFFECTOR_MEMORY = 3\
+\
+STAY = 0\
+GO_LN = 1\
+GO_BLOOD = 2\
+GO_TISSUE = 3\
+\
+CTRL_COLOR = "#1f77b4"\
+FTY_COLOR = "#d62728"\
+\
+SAVE_DIR = "figures"\
+os.makedirs(SAVE_DIR, exist_ok=True)\
+\
+# ============================================================\
+# ENVIRONMENT\
+# ============================================================\
+\
+class LymphocyteEnvFTY(gym.Env):\
+    metadata = \{"render_modes": []\}\
+\
+    def __init__(self, fty720=False, max_steps=MAX_STEPS):\
+        super().__init__()\
+        self.fty720 = fty720\
+        self.max_steps = max_steps\
+\
+        # Flattened observation: [loc, state] for each cell\
+        self.observation_space = spaces.Box(\
+            low=0,\
+            high=3,\
+            shape=(N_CELLS * 2,),\
+            dtype=np.float32\
+        )\
+\
+        # One action per cell\
+        self.action_space = spaces.MultiDiscrete([4] * N_CELLS)\
+\
+        self.t = 0\
+        self.cells = None\
+\
+    def reset(self, seed=None, options=None):\
+        super().reset(seed=seed)\
+\
+        self.t = 0\
+        self.cells = np.zeros((N_CELLS, 2), dtype=np.int32)\
+        self.cells[:, 0] = LOC_LN\
+        self.cells[:, 1] = NAIVE\
+\
+        obs = self.cells.flatten().astype(np.float32)\
+        info = \{\}\
+        return obs, info\
+\
+    def step(self, actions):\
+        total_reward = 0.0\
+\
+        for i in range(N_CELLS):\
+            loc, state = self.cells[i]\
+            prev_loc, prev_state = loc, state\
+            act = int(actions[i])\
+\
+            # ---------------------------\
+            # MIGRATION\
+            # ---------------------------\
+            if act == GO_BLOOD:\
+                # FTY720 blocks LN egress to blood\
+                if not (self.fty720 and loc == LOC_LN):\
+                    loc = LOC_BLOOD\
+\
+            elif act == GO_LN:\
+                loc = LOC_LN\
+\
+            elif act == GO_TISSUE:\
+                # Tissue entry only from blood\
+                if loc == LOC_BLOOD:\
+                    loc = LOC_TISSUE\
+\
+            # ---------------------------\
+            # ACTIVATION\
+            # ---------------------------\
+            # Use environment RNG for reproducibility\
+            if loc == LOC_LN and state == NAIVE and self.t > 5:\
+                if self.np_random.random() < 0.3:\
+                    state = EFFECTOR\
+\
+            # ---------------------------\
+            # EFFECTOR REWARD\
+            # ---------------------------\
+            if state == EFFECTOR and prev_loc != LOC_TISSUE and loc == LOC_TISSUE:\
+                total_reward += 1.5\
+\
+            # ---------------------------\
+            # MEMORY FORMATION\
+            # ---------------------------\
+            if prev_state == EFFECTOR and self.t > 20:\
+                if loc == LOC_LN:\
+                    state = CENTRAL_MEMORY\
+                elif loc == LOC_TISSUE:\
+                    state = EFFECTOR_MEMORY\
+\
+            # Reward for CM transition\
+            if prev_state != CENTRAL_MEMORY and state == CENTRAL_MEMORY:\
+                total_reward += 0.5\
+\
+            self.cells[i] = [loc, state]\
+\
+        self.t += 1\
+        terminated = self.t >= self.max_steps\
+        truncated = False\
+        obs = self.cells.flatten().astype(np.float32)\
+        info = \{\}\
+\
+        return obs, total_reward, terminated, truncated, info\
+\
+# ============================================================\
+# HELPERS\
+# ============================================================\
+\
+def zscore_heatmap(hm):\
+    """\
+    Z-score normalization across time for each location.\
+    hm shape: (3, T)\
+    """\
+    mean = hm.mean(axis=1, keepdims=True)\
+    std = hm.std(axis=1, keepdims=True) + 1e-6\
+    return (hm - mean) / std\
+\
+def significance_star(p):\
+    if p < 1e-4:\
+        return "****"\
+    elif p < 1e-3:\
+        return "***"\
+    elif p < 1e-2:\
+        return "**"\
+    elif p < 0.05:\
+        return "*"\
+    return "ns"\
+\
+def add_panel_label(ax, label):\
+    ax.text(\
+        -0.18, 1.08, label,\
+        transform=ax.transAxes,\
+        fontsize=13,\
+        fontweight="bold",\
+        va="top",\
+        ha="left"\
+    )\
+\
+def style_axes(ax):\
+    ax.spines["top"].set_visible(False)\
+    ax.spines["right"].set_visible(False)\
+\
+# ============================================================\
+# TRAIN\
+# ============================================================\
+\
+def train_env(fty=False, timesteps=TRAIN_TIMESTEPS, seed=0):\
+    env = Monitor(LymphocyteEnvFTY(fty720=fty))\
+    model = PPO(\
+        "MlpPolicy",\
+        env,\
+        verbose=1,\
+        seed=seed\
+    )\
+    model.learn(total_timesteps=timesteps)\
+    return model\
+\
+# ============================================================\
+# EVALUATION\
+# ============================================================\
+\
+def evaluate(model, fty=False, episodes=EVAL_EPISODES):\
+    env = LymphocyteEnvFTY(fty720=fty)\
+\
+    rewards = []\
+    cm_counts = []\
+    em_counts = []\
+\
+    tissue_time = np.zeros(MAX_STEPS, dtype=np.float64)\
+    ln_time = np.zeros(MAX_STEPS, dtype=np.float64)\
+    heatmap = np.zeros((3, MAX_STEPS), dtype=np.float64)\
+\
+    for ep in range(episodes):\
+        obs, _ = env.reset(seed=ep)\
+        done = False\
+        t = 0\
+        total_reward = 0.0\
+\
+        while not done:\
+            action, _ = model.predict(obs, deterministic=True)\
+            obs, reward, terminated, truncated, _ = env.step(action)\
+            done = terminated or truncated\
+\
+            total_reward += reward\
+            locs = env.cells[:, 0]\
+\
+            tissue_time[t] += np.mean(locs == LOC_TISSUE)\
+            ln_time[t] += np.mean(locs == LOC_LN)\
+\
+            for loc in [LOC_LN, LOC_BLOOD, LOC_TISSUE]:\
+                heatmap[loc, t] += np.mean(locs == loc)\
+\
+            t += 1\
+\
+        rewards.append(total_reward)\
+\
+        states = env.cells[:, 1]\
+        cm_counts.append(np.sum(states == CENTRAL_MEMORY))\
+        em_counts.append(np.sum(states == EFFECTOR_MEMORY))\
+\
+    rewards = np.array(rewards)\
+    cm_counts = np.array(cm_counts)\
+    em_counts = np.array(em_counts)\
+    tissue_time /= episodes\
+    ln_time /= episodes\
+    heatmap /= episodes\
+\
+    return rewards, cm_counts, em_counts, tissue_time, ln_time, heatmap\
+\
+def evaluate_paired(model_ctrl, model_fty, episodes=EVAL_EPISODES):\
+    """\
+    Seed-matched paired evaluation:\
+    same episode seed used independently in Ctrl and FTY720 environments.\
+    """\
+    ctrl_log_list = []\
+    fty_log_list = []\
+\
+    for seed in range(episodes):\
+        env_ctrl = LymphocyteEnvFTY(fty720=False)\
+        env_fty = LymphocyteEnvFTY(fty720=True)\
+\
+        obs_c, _ = env_ctrl.reset(seed=seed)\
+        obs_f, _ = env_fty.reset(seed=seed)\
+\
+        done_c = False\
+        done_f = False\
+\
+        while not done_c:\
+            a_c, _ = model_ctrl.predict(obs_c, deterministic=True)\
+            obs_c, _, term_c, trunc_c, _ = env_ctrl.step(a_c)\
+            done_c = term_c or trunc_c\
+\
+        while not done_f:\
+            a_f, _ = model_fty.predict(obs_f, deterministic=True)\
+            obs_f, _, term_f, trunc_f, _ = env_fty.step(a_f)\
+            done_f = term_f or trunc_f\
+\
+        s_c = env_ctrl.cells[:, 1]\
+        s_f = env_fty.cells[:, 1]\
+\
+        cm_c = np.sum(s_c == CENTRAL_MEMORY)\
+        em_c = np.sum(s_c == EFFECTOR_MEMORY)\
+\
+        cm_f = np.sum(s_f == CENTRAL_MEMORY)\
+        em_f = np.sum(s_f == EFFECTOR_MEMORY)\
+\
+        ctrl_log_list.append(np.log((cm_c + 1) / (em_c + 1)))\
+        fty_log_list.append(np.log((cm_f + 1) / (em_f + 1)))\
+\
+    return np.array(ctrl_log_list), np.array(fty_log_list)\
+\
+# ============================================================\
+# RUN\
+# ============================================================\
+\
+model_ctrl = train_env(fty=False, timesteps=TRAIN_TIMESTEPS, seed=0)\
+model_fty = train_env(fty=True, timesteps=TRAIN_TIMESTEPS, seed=0)\
+\
+ctrl_r, ctrl_cm, ctrl_em, ctrl_tissue, ctrl_ln, ctrl_heat = evaluate(model_ctrl, fty=False)\
+fty_r, fty_cm, fty_em, fty_tissue, fty_ln, fty_heat = evaluate(model_fty, fty=True)\
+\
+ctrl_heat_z = zscore_heatmap(ctrl_heat)\
+fty_heat_z = zscore_heatmap(fty_heat)\
+\
+ctrl_frac = ctrl_cm / (ctrl_cm + ctrl_em + 1e-6)\
+fty_frac = fty_cm / (fty_cm + fty_em + 1e-6)\
+\
+ctrl_log_paired, fty_log_paired = evaluate_paired(model_ctrl, model_fty)\
+t_stat, p_val = ttest_rel(ctrl_log_paired, fty_log_paired)\
+\
+# ============================================================\
+# FIGURE 3\
+# ============================================================\
+\
+fig, axes = plt.subplots(2, 4, figsize=(16, 9), constrained_layout=True)\
+axes = axes.flatten()\
+\
+# A. Episode reward distribution\
+ax = axes[0]\
+ax.hist(ctrl_r, bins=12, alpha=0.65, color=CTRL_COLOR, label="Ctrl", edgecolor="black", linewidth=0.5)\
+ax.hist(fty_r, bins=12, alpha=0.65, color=FTY_COLOR, label="FTY720", edgecolor="black", linewidth=0.5)\
+ax.set_title("Episode reward distribution")\
+ax.set_xlabel("Total reward")\
+ax.set_ylabel("Count")\
+ax.legend(frameon=False)\
+style_axes(ax)\
+add_panel_label(ax, "A")\
+\
+# B. Total reward\
+ax = axes[1]\
+bp = ax.boxplot(\
+    [ctrl_r, fty_r],\
+    labels=["Ctrl", "FTY720"],\
+    patch_artist=True,\
+    widths=0.6,\
+    medianprops=dict(color="black", linewidth=1.2),\
+    boxprops=dict(linewidth=1.0),\
+    whiskerprops=dict(linewidth=1.0),\
+    capprops=dict(linewidth=1.0)\
+)\
+for patch, color in zip(bp["boxes"], [CTRL_COLOR, FTY_COLOR]):\
+    patch.set_facecolor(color)\
+    patch.set_alpha(0.65)\
+ax.set_title("Total reward")\
+ax.set_ylabel("Reward")\
+style_axes(ax)\
+add_panel_label(ax, "B")\
+\
+# C. Tissue occupancy\
+ax = axes[2]\
+ax.plot(ctrl_tissue, color=CTRL_COLOR, linewidth=2.0, label="Ctrl")\
+ax.plot(fty_tissue, color=FTY_COLOR, linewidth=2.0, label="FTY720")\
+ax.set_title("Tissue occupancy")\
+ax.set_xlabel("Time step")\
+ax.set_ylabel("Fraction of cells")\
+ax.set_ylim(0, 1)\
+ax.legend(frameon=False)\
+style_axes(ax)\
+add_panel_label(ax, "C")\
+\
+# D. LN retention\
+ax = axes[3]\
+ax.plot(ctrl_ln, color=CTRL_COLOR, linewidth=2.0, label="Ctrl")\
+ax.plot(fty_ln, color=FTY_COLOR, linewidth=2.0, label="FTY720")\
+ax.set_title("LN retention")\
+ax.set_xlabel("Time step")\
+ax.set_ylabel("Fraction of cells")\
+ax.set_ylim(0, 1)\
+ax.legend(frameon=False)\
+style_axes(ax)\
+add_panel_label(ax, "D")\
+\
+# E. Ctrl heatmap\
+ax = axes[4]\
+im = ax.imshow(\
+    ctrl_heat_z,\
+    aspect="auto",\
+    origin="lower",\
+    vmin=-2,\
+    vmax=2,\
+    interpolation="nearest"\
+)\
+ax.set_title("Ctrl trajectory (Z-score)")\
+ax.set_xlabel("Time step")\
+ax.set_yticks([0, 1, 2])\
+ax.set_yticklabels(["LN", "Blood", "Tissue"])\
+style_axes(ax)\
+add_panel_label(ax, "E")\
+\
+# F. FTY720 heatmap\
+ax = axes[5]\
+im2 = ax.imshow(\
+    fty_heat_z,\
+    aspect="auto",\
+    origin="lower",\
+    vmin=-2,\
+    vmax=2,\
+    interpolation="nearest"\
+)\
+ax.set_title("FTY720 trajectory (Z-score)")\
+ax.set_xlabel("Time step")\
+ax.set_yticks([0, 1, 2])\
+ax.set_yticklabels(["LN", "Blood", "Tissue"])\
+style_axes(ax)\
+add_panel_label(ax, "F")\
+\
+# Shared colorbar for E-F\
+cbar = fig.colorbar(im, ax=[axes[4], axes[5]], shrink=0.9, pad=0.02)\
+cbar.set_label("Z-score")\
+\
+# G. Memory subsets\
+ax = axes[6]\
+bp = ax.boxplot(\
+    [ctrl_cm, ctrl_em, fty_cm, fty_em],\
+    labels=["Ctrl CM", "Ctrl EM", "FTY CM", "FTY EM"],\
+    patch_artist=True,\
+    widths=0.6,\
+    medianprops=dict(color="black", linewidth=1.2),\
+    boxprops=dict(linewidth=1.0),\
+    whiskerprops=dict(linewidth=1.0),\
+    capprops=dict(linewidth=1.0)\
+)\
+for patch, color in zip(bp["boxes"], [CTRL_COLOR, CTRL_COLOR, FTY_COLOR, FTY_COLOR]):\
+    patch.set_facecolor(color)\
+    patch.set_alpha(0.65)\
+ax.set_title("Memory subsets")\
+ax.set_ylabel("Cell count")\
+ax.tick_params(axis="x", rotation=20)\
+style_axes(ax)\
+add_panel_label(ax, "G")\
+\
+# H. Paired log(CM/EM)\
+ax = axes[7]\
+bp = ax.boxplot(\
+    [ctrl_log_paired, fty_log_paired],\
+    labels=["Ctrl", "FTY720"],\
+    patch_artist=True,\
+    widths=0.6,\
+    medianprops=dict(color="black", linewidth=1.2),\
+    boxprops=dict(linewidth=1.0),\
+    whiskerprops=dict(linewidth=1.0),\
+    capprops=dict(linewidth=1.0)\
+)\
+for patch, color in zip(bp["boxes"], [CTRL_COLOR, FTY_COLOR]):\
+    patch.set_facecolor(color)\
+    patch.set_alpha(0.65)\
+\
+# paired points\
+for i in range(len(ctrl_log_paired)):\
+    ax.plot(\
+        [1, 2],\
+        [ctrl_log_paired[i], fty_log_paired[i]],\
+        color="0.75",\
+        linewidth=0.8,\
+        zorder=0\
+    )\
+\
+# significance line\
+star = significance_star(p_val)\
+y_max = max(np.max(ctrl_log_paired), np.max(fty_log_paired))\
+y_min = min(np.min(ctrl_log_paired), np.min(fty_log_paired))\
+yr = max(y_max - y_min, 0.3)\
+y = y_max + 0.10 * yr\
+h = 0.04 * yr\
+\
+ax.plot([1, 1, 2, 2], [y, y + h, y + h, y], color="black", linewidth=1.0)\
+ax.text(1.5, y + h + 0.02 * yr, f"\{star\}\\nP = \{p_val:.2e\}", ha="center", va="bottom", fontsize=9)\
+\
+ax.set_title("Paired log(CM/EM)")\
+ax.set_ylabel("log(CM/EM)")\
+style_axes(ax)\
+add_panel_label(ax, "H")\
+\
+# Optional overall title\
+# fig.suptitle("Figure 3. PPO-based lymphocyte migration under control and FTY720 conditions", y=1.02)\
+\
+plt.savefig(os.path.join(SAVE_DIR, "Figure3.png"), dpi=600, bbox_inches="tight")\
+plt.savefig(os.path.join(SAVE_DIR, "Figure3.pdf"), dpi=600, bbox_inches="tight")\
+plt.show()\
+plt.close()}

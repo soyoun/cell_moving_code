@@ -1,0 +1,665 @@
+{\rtf1\ansi\ansicpg1252\cocoartf2822
+\cocoatextscaling0\cocoaplatform0{\fonttbl\f0\fswiss\fcharset0 Helvetica;\f1\fnil\fcharset0 LucidaGrande;}
+{\colortbl;\red255\green255\blue255;}
+{\*\expandedcolortbl;;}
+\paperw11900\paperh16840\margl1440\margr1440\vieww16400\viewh11460\viewkind0
+\pard\tx720\tx1440\tx2160\tx2880\tx3600\tx4320\tx5040\tx5760\tx6480\tx7200\tx7920\tx8640\pardirnatural\partightenfactor0
+
+\f0\fs24 \cf0 # implementation of FTY720 perturbation\
+\
+import numpy as np\
+import gymnasium as gym\
+from gymnasium import spaces\
+\
+MAX_CELLS = 256  # truncate for stability\
+\
+class MultiAgentLymphocyteEnv(gym.Env):\
+    def __init__(self, max_steps=30, fty720=False):\
+        super().__init__()\
+        self.fty720 = fty720\
+       \
+        # Each cell: [location, activation, age]\
+        self.cell_dim = 3\
+\
+        # Observation: padded cell matrix\
+        self.observation_space = spaces.Box(\
+            low=0,\
+            high=10,\
+            shape=(MAX_CELLS, self.cell_dim),\
+            dtype=np.float32\
+        )\
+\
+        # Action per cell (vectorized)\
+        self.action_space = spaces.MultiDiscrete([4] * MAX_CELLS)\
+\
+        self.max_steps = max_steps\
+        self.reset()\
+\
+    def reset(self, seed=None, options=None):\
+        super().reset(seed=seed)\
+\
+        self.cells = [[0, 0, 0]]  # one naive cell\
+        self.antigen = np.random.choice([0, 1])\
+        self.t = 0\
+\
+        return self._get_obs(), \{\}\
+\
+    def _get_obs(self):\
+        obs = np.zeros((MAX_CELLS, self.cell_dim))\
+\
+        for i, c in enumerate(self.cells[:MAX_CELLS]):\
+            obs[i] = c\
+\
+        return obs.astype(np.float32)\
+\
+    def step(self, actions):\
+        reward = 0\
+        new_cells = []\
+\
+        for i, cell in enumerate(self.cells[:MAX_CELLS]):\
+            loc, act, age = cell\
+            action = actions[i]\
+\
+\
+            # --- Migration ---\
+            if action == 1:\
+                loc = 0  # LN\
+\
+            elif action == 2:\
+                # Blood (egress)\
+                if self.fty720:\
+                    # FTY720 blocks egress 
+\f1 \uc0\u8594 
+\f0  stay in LN\
+                    loc = 0\
+                else:\
+                    loc = 1\
+\
+            elif action == 3:\
+                loc = 2  # tissue\
+\
+\
+            \
+            # --- Activation ---\
+            if loc == 0 and self.antigen == 1 and act == 0:\
+                if np.random.rand() < 0.7:\
+                    act = 1\
+                    reward += 2\
+\
+            # --- Expansion ---\
+            if act == 1:\
+                if np.random.rand() < 0.8:\
+                    new_cells.append([loc, 1, 0])\
+\
+            # --- Effector function ---\
+            if act == 1 and loc == 2 and self.antigen == 1:\
+                reward += 1\
+\
+            # --- Contraction / memory ---\
+            if act == 1 and self.antigen == 0:\
+                act = 2  # memory\
+\
+            age += 1\
+            cell[:] = [loc, act, age]\
+\
+        # update population\
+        self.cells.extend(new_cells)\
+\
+        # truncate\
+        if len(self.cells) > MAX_CELLS:\
+            self.cells = self.cells[:MAX_CELLS]\
+\
+        # antigen clearance\
+        if reward > 5:\
+            self.antigen = 0\
+\
+        self.t += 1\
+        terminated = self.t >= self.max_steps\
+        truncated = False\
+\
+        return self._get_obs(), reward, terminated, truncated, \{\}\
+\
+        \
+# Train two conditions (matched Seeds)\
+\
+import numpy as np\
+from stable_baselines3 import PPO\
+\
+SEED = 42\
+\
+# Control\
+env_ctrl = MultiAgentLymphocyteEnv(fty720=False)\
+env_ctrl.reset(seed=SEED)\
+\
+model_ctrl = PPO("MlpPolicy", env_ctrl, verbose=1)\
+model_ctrl.learn(50000)\
+\
+# FTY720\
+env_fty = MultiAgentLymphocyteEnv(fty720=True)\
+env_fty.reset(seed=SEED)\
+\
+model_fty = PPO("MlpPolicy", env_fty, verbose=1)\
+model_fty.learn(50000)\
+\
+\
+# Evaluation Function (shared)\
+def evaluate_rewards(model, env, episodes=50):\
+    rewards = []\
+\
+    for _ in range(episodes):\
+        obs, _ = env.reset()\
+        done = False\
+        total_reward = 0\
+\
+        while not done:\
+            action, _ = model.predict(obs, deterministic=True)\
+            obs, reward, done, _, _ = env.step(action)\
+            total_reward += reward\
+\
+        rewards.append(total_reward)\
+\
+    return np.array(rewards)\
+\
+# Collect Data\
+\
+r_ctrl = evaluate_rewards(model_ctrl, env_ctrl)\
+r_fty  = evaluate_rewards(model_fty, env_fty)\
+\
+\
+# Statistical Comparison\
+\
+from scipy.stats import ttest_ind\
+\
+t_stat, p_val = ttest_ind(r_ctrl, r_fty)\
+\
+\
+# Side-by-side reward curves (Figures)\
+\
+import matplotlib.pyplot as plt\
+\
+plt.figure(figsize=(6,5))\
+\
+# Mean \'b1 SEM\
+def mean_sem(x):\
+    return np.mean(x), np.std(x)/np.sqrt(len(x))\
+\
+m1, s1 = mean_sem(r_ctrl)\
+m2, s2 = mean_sem(r_fty)\
+\
+plt.bar(\
+    ["Control", "FTY720"],\
+    [m1, m2],\
+    yerr=[s1, s2]\
+)\
+\
+plt.ylabel("Cumulative Reward")\
+plt.title("Effect of FTY720 on Lymphocyte Migration Policy")\
+\
+plt.text(\
+    0.5, max(m1, m2)*0.9,\
+    f"p = \{p_val:.2e\}",\
+    ha='center'\
+)\
+\
+plt.tight_layout()\
+plt.show()\
+\
+\
+\
+# Figure 3\
+import numpy as np\
+import matplotlib.pyplot as plt\
+from matplotlib import rcParams\
+from scipy.stats import ttest_ind\
+\
+# ============================================================\
+# GLOBAL STYLE\
+# ============================================================\
+\
+rcParams.update(\{\
+    "font.family": "sans-serif",\
+    "font.sans-serif": ["Arial", "Helvetica", "DejaVu Sans"],\
+    "font.size": 9,\
+    "axes.linewidth": 1.0,\
+    "axes.titlesize": 10,\
+    "axes.labelsize": 9,\
+    "xtick.labelsize": 8,\
+    "ytick.labelsize": 8,\
+    "legend.fontsize": 8,\
+\})\
+\
+LINEWIDTH_MAIN = 2.0\
+LINEWIDTH_LIGHT = 1.2\
+\
+LOC_LN = 0\
+LOC_BLOOD = 1\
+LOC_TISSUE = 2\
+\
+LOC_NAMES = \{\
+    LOC_LN: "LN",\
+    LOC_BLOOD: "Blood",\
+    LOC_TISSUE: "Tissue",\
+\}\
+\
+# ============================================================\
+# HELPERS\
+# ============================================================\
+\
+def add_panel_label(ax, label):\
+    ax.text(\
+        -0.15, 1.08, label,\
+        transform=ax.transAxes,\
+        fontsize=12,\
+        fontweight="bold",\
+        va="top",\
+        ha="right"\
+    )\
+\
+def clean_axis(ax):\
+    ax.spines["top"].set_visible(False)\
+    ax.spines["right"].set_visible(False)\
+\
+def sem(x):\
+    x = np.asarray(x, dtype=float)\
+    return np.std(x, ddof=1) / np.sqrt(len(x)) if len(x) > 1 else 0.0\
+\
+def safe_predict(model, obs):\
+    action, _ = model.predict(obs, deterministic=True)\
+    return action\
+\
+def rollout_episode(model, env, max_steps=None):\
+    """\
+    Returns per-episode data for Figure 3.\
+    """\
+    obs, _ = env.reset()\
+    terminated = False\
+    truncated = False\
+    t = 0\
+\
+    rewards = []\
+    cum_rewards = []\
+    loc_counts_over_time = []\
+    tissue_fraction_over_time = []\
+    pop_snapshots = []\
+\
+    cumulative_reward = 0.0\
+\
+    while not (terminated or truncated):\
+        action = safe_predict(model, obs)\
+        obs, reward, terminated, truncated, _ = env.step(action)\
+\
+        rewards.append(reward)\
+        cumulative_reward += reward\
+        cum_rewards.append(cumulative_reward)\
+\
+        n_cells = len(env.cells)\
+        loc_counts = np.zeros(3, dtype=float)\
+\
+        for cell in env.cells:\
+            loc = int(cell[0])\
+            if 0 <= loc <= 2:\
+                loc_counts[loc] += 1\
+\
+        loc_counts_over_time.append(loc_counts.copy())\
+\
+        if n_cells > 0:\
+            tissue_fraction_over_time.append(loc_counts[LOC_TISSUE] / n_cells)\
+        else:\
+            tissue_fraction_over_time.append(0.0)\
+\
+        pop_snapshots.append([list(c) for c in env.cells])\
+\
+        t += 1\
+        if max_steps is not None and t >= max_steps:\
+            break\
+\
+    return \{\
+        "total_reward": cumulative_reward,\
+        "rewards": np.asarray(rewards, dtype=float),\
+        "cum_rewards": np.asarray(cum_rewards, dtype=float),\
+        "loc_counts_over_time": np.asarray(loc_counts_over_time, dtype=float),\
+        "tissue_fraction_over_time": np.asarray(tissue_fraction_over_time, dtype=float),\
+        "snapshots": pop_snapshots,\
+    \}\
+\
+def collect_condition(model, env, n_episodes=50, max_steps=None):\
+    results = []\
+    for _ in range(n_episodes):\
+        ep = rollout_episode(model, env, max_steps=max_steps)\
+        results.append(ep)\
+    return results\
+\
+def pad_and_stack(arrays, pad_value=np.nan):\
+    max_len = max(len(a) for a in arrays)\
+    out = np.full((len(arrays), max_len), pad_value, dtype=float)\
+    for i, a in enumerate(arrays):\
+        out[i, :len(a)] = a\
+    return out\
+\
+def mean_sem_over_time(arrays):\
+    stacked = pad_and_stack(arrays, pad_value=np.nan)\
+    mean = np.nanmean(stacked, axis=0)\
+    n = np.sum(~np.isnan(stacked), axis=0)\
+    std = np.nanstd(stacked, axis=0, ddof=1)\
+    sem_vals = std / np.sqrt(np.maximum(n, 1))\
+    sem_vals[np.isnan(sem_vals)] = 0.0\
+    return mean, sem_vals\
+\
+def mean_loc_distribution(results):\
+    """\
+    Mean spatial distribution across all timepoints and episodes.\
+    """\
+    all_counts = []\
+    for ep in results:\
+        counts = ep["loc_counts_over_time"]\
+        if len(counts) > 0:\
+            all_counts.append(np.nanmean(counts, axis=0))\
+    arr = np.asarray(all_counts, dtype=float)\
+    mean = np.mean(arr, axis=0)\
+    sem_vals = np.std(arr, axis=0, ddof=1) / np.sqrt(len(arr)) if len(arr) > 1 else np.zeros(3)\
+    return mean, sem_vals\
+\
+def choose_snapshot_index(results, fraction=0.6):\
+    """\
+    Pick a representative late-mid timepoint for panel E.\
+    """\
+    lengths = [len(ep["snapshots"]) for ep in results if len(ep["snapshots"]) > 0]\
+    if not lengths:\
+        return 0\
+    median_len = int(np.median(lengths))\
+    return max(0, min(median_len - 1, int(median_len * fraction)))\
+\
+def get_representative_snapshot(results, which="median_reward", snapshot_idx=None):\
+    """\
+    Pick one representative episode and return one snapshot.\
+    """\
+    total_rewards = np.array([ep["total_reward"] for ep in results], dtype=float)\
+    order = np.argsort(total_rewards)\
+\
+    if which == "median_reward":\
+        ep_idx = order[len(order) // 2]\
+    elif which == "best":\
+        ep_idx = order[-1]\
+    else:\
+        ep_idx = order[0]\
+\
+    ep = results[ep_idx]\
+    if snapshot_idx is None:\
+        snapshot_idx = choose_snapshot_index(results)\
+    snapshot_idx = min(snapshot_idx, len(ep["snapshots"]) - 1)\
+    return ep["snapshots"][snapshot_idx]\
+\
+# ============================================================\
+# PANEL A\
+# ============================================================\
+\
+def plot_A(ax, ctrl_results, fty_results):\
+    ctrl_rewards = np.array([ep["total_reward"] for ep in ctrl_results], dtype=float)\
+    fty_rewards = np.array([ep["total_reward"] for ep in fty_results], dtype=float)\
+\
+    means = [np.mean(ctrl_rewards), np.mean(fty_rewards)]\
+    sems = [sem(ctrl_rewards), sem(fty_rewards)]\
+\
+    x = np.arange(2)\
+    ax.bar(x, means, yerr=sems, capsize=4, width=0.65)\
+\
+    # overlay individual points\
+    rng = np.random.default_rng(0)\
+    ax.scatter(np.full_like(ctrl_rewards, x[0]) + rng.normal(0, 0.04, len(ctrl_rewards)),\
+               ctrl_rewards, s=18, alpha=0.6)\
+    ax.scatter(np.full_like(fty_rewards, x[1]) + rng.normal(0, 0.04, len(fty_rewards)),\
+               fty_rewards, s=18, alpha=0.6)\
+\
+    stat = ttest_ind(ctrl_rewards, fty_rewards, equal_var=False)\
+    p_text = f"p = \{stat.pvalue:.2e\}"\
+\
+    ymax = max(np.max(ctrl_rewards), np.max(fty_rewards), max(means) + max(sems))\
+    yline = ymax * 1.08 if ymax > 0 else 1.0\
+    ax.plot([0, 0, 1, 1], [yline*0.98, yline, yline, yline*0.98], lw=1.2, c="black")\
+    ax.text(0.5, yline * 1.02, p_text, ha="center", va="bottom", fontsize=8)\
+\
+    ax.set_xticks(x)\
+    ax.set_xticklabels(["Control", "FTY720"])\
+    ax.set_ylabel("Cumulative reward")\
+    ax.set_title("Total reward")\
+    clean_axis(ax)\
+    add_panel_label(ax, "A")\
+\
+# ============================================================\
+# PANEL B\
+# ============================================================\
+\
+def plot_B(ax, ctrl_results, fty_results):\
+    ctrl_curves = [ep["cum_rewards"] for ep in ctrl_results]\
+    fty_curves = [ep["cum_rewards"] for ep in fty_results]\
+\
+    ctrl_mean, ctrl_sem = mean_sem_over_time(ctrl_curves)\
+    fty_mean, fty_sem = mean_sem_over_time(fty_curves)\
+\
+    x1 = np.arange(len(ctrl_mean))\
+    x2 = np.arange(len(fty_mean))\
+\
+    ax.plot(x1, ctrl_mean, linewidth=LINEWIDTH_MAIN, label="Control")\
+    ax.fill_between(x1, ctrl_mean - ctrl_sem, ctrl_mean + ctrl_sem, alpha=0.2)\
+\
+    ax.plot(x2, fty_mean, linewidth=LINEWIDTH_MAIN, label="FTY720")\
+    ax.fill_between(x2, fty_mean - fty_sem, fty_mean + fty_sem, alpha=0.2)\
+\
+    ax.set_xlabel("Time")\
+    ax.set_ylabel("Cumulative reward")\
+    ax.set_title("Reward accumulation over time")\
+    ax.legend(frameon=False)\
+    clean_axis(ax)\
+    add_panel_label(ax, "B")\
+\
+# ============================================================\
+# PANEL C\
+# ============================================================\
+\
+def plot_C(ax, ctrl_results, fty_results):\
+    ctrl_mean, ctrl_sem = mean_loc_distribution(ctrl_results)\
+    fty_mean, fty_sem = mean_loc_distribution(fty_results)\
+\
+    # normalize to fractions\
+    ctrl_frac = ctrl_mean / np.sum(ctrl_mean) if np.sum(ctrl_mean) > 0 else ctrl_mean\
+    fty_frac = fty_mean / np.sum(fty_mean) if np.sum(fty_mean) > 0 else fty_mean\
+\
+    ctrl_frac_sem = ctrl_sem / np.sum(ctrl_mean) if np.sum(ctrl_mean) > 0 else ctrl_sem\
+    fty_frac_sem = fty_sem / np.sum(fty_mean) if np.sum(fty_mean) > 0 else fty_sem\
+\
+    x = np.arange(3)\
+    w = 0.35\
+\
+    ax.bar(x - w/2, ctrl_frac, yerr=ctrl_frac_sem, capsize=4, width=w, label="Control")\
+    ax.bar(x + w/2, fty_frac, yerr=fty_frac_sem, capsize=4, width=w, label="FTY720")\
+\
+    ax.set_xticks(x)\
+    ax.set_xticklabels(["LN", "Blood", "Tissue"])\
+    ax.set_ylabel("Fraction of cells")\
+    ax.set_ylim(0, 1)\
+    ax.set_title("Spatial distribution")\
+    ax.legend(frameon=False)\
+    clean_axis(ax)\
+    add_panel_label(ax, "C")\
+\
+# ============================================================\
+# PANEL D\
+# ============================================================\
+\
+def plot_D(ax, ctrl_results, fty_results):\
+    ctrl_curves = [ep["tissue_fraction_over_time"] for ep in ctrl_results]\
+    fty_curves = [ep["tissue_fraction_over_time"] for ep in fty_results]\
+\
+    ctrl_mean, ctrl_sem = mean_sem_over_time(ctrl_curves)\
+    fty_mean, fty_sem = mean_sem_over_time(fty_curves)\
+\
+    x1 = np.arange(len(ctrl_mean))\
+    x2 = np.arange(len(fty_mean))\
+\
+    ax.plot(x1, ctrl_mean, linewidth=LINEWIDTH_MAIN, label="Control")\
+    ax.fill_between(x1, ctrl_mean - ctrl_sem, ctrl_mean + ctrl_sem, alpha=0.2)\
+\
+    ax.plot(x2, fty_mean, linewidth=LINEWIDTH_MAIN, label="FTY720")\
+    ax.fill_between(x2, fty_mean - fty_sem, fty_mean + fty_sem, alpha=0.2)\
+\
+    ax.set_xlabel("Time")\
+    ax.set_ylabel("Tissue-localized fraction")\
+    ax.set_ylim(0, 1)\
+    ax.set_title("Peripheral tissue localization")\
+    ax.legend(frameon=False)\
+    clean_axis(ax)\
+    add_panel_label(ax, "D")\
+\
+# ============================================================\
+# PANEL E\
+# ============================================================\
+\
+def extract_compartment_fractions(results):\
+    """\
+    For each episode, compute fraction of cells in LN, Blood, Tissue.\
+    """\
+    fractions = []\
+\
+    for ep in results:\
+        counts = ep["loc_counts_over_time"]\
+\
+        if len(counts) == 0:\
+            continue\
+\
+        # average over time within episode\
+        mean_counts = np.mean(counts, axis=0)\
+\
+        total = np.sum(mean_counts)\
+        if total > 0:\
+            frac = mean_counts / total\
+        else:\
+            frac = np.zeros(3)\
+\
+        fractions.append(frac)\
+\
+    return np.array(fractions)  # shape: (episodes, 3)\
+\
+def plot_E(ax, ctrl_results, fty_results):\
+\
+    ctrl_frac = extract_compartment_fractions(ctrl_results)\
+    fty_frac = extract_compartment_fractions(fty_results)\
+\
+    data = [\
+        ctrl_frac[:, 0], ctrl_frac[:, 1], ctrl_frac[:, 2],\
+        fty_frac[:, 0],  fty_frac[:, 1],  fty_frac[:, 2],\
+    ]\
+\
+    positions = [0, 1, 2, 4, 5, 6]\
+\
+    parts = ax.violinplot(\
+        data,\
+        positions=positions,\
+        widths=0.6,\
+        showmeans=True,\
+        showextrema=False,\
+        showmedians=False\
+    )\
+\
+    # optional: soften appearance\
+    for pc in parts['bodies']:\
+        pc.set_alpha(0.5)\
+\
+    # ---- AXIS FIX ----\
+    ax.set_xticks(positions)\
+    ax.set_xticklabels(["LN", "Blood", "Tissue",\
+                        "LN", "Blood", "Tissue"])\
+\
+    # group labels\
+    ax.text(1.0, 1.05, "Control",\
+            ha="center", transform=ax.get_xaxis_transform(), fontsize=8)\
+    ax.text(5.0, 1.05, "FTY720",\
+            ha="center", transform=ax.get_xaxis_transform(), fontsize=8)\
+\
+    # separation line (recommended)\
+    ax.axvline(3.0, linestyle="--", linewidth=1.0, alpha=0.5)\
+\
+    ax.set_ylabel("Fraction of cells")\
+    ax.set_ylim(0, 1)\
+    ax.set_title("Compartmental distribution (episode-level)")\
+\
+    clean_axis(ax)\
+    add_panel_label(ax, "E")  \
+\
+# ============================================================\
+# PANEL F\
+# ============================================================\
+\
+def plot_F(ax):\
+    ax.axis("off")\
+\
+    xs = [0.5, 0.5, 0.5, 0.5]\
+    ys = [0.85, 0.62, 0.39, 0.16]\
+    labels = [\
+        "LN-to-blood egress\\nis pharmacologically restricted",\
+        "Reduced transition to blood\\nlimits tissue trafficking",\
+        "Effector deployment to tissue\\nis diminished",\
+        "System-level reward declines\\ndue to impaired antigen clearance",\
+    ]\
+\
+    for x, y, text in zip(xs, ys, labels):\
+        ax.text(\
+            x, y, text,\
+            ha="center", va="center",\
+            fontsize=9,\
+            bbox=dict(boxstyle="round,pad=0.35", fc="white", ec="black")\
+        )\
+\
+    for y1, y2 in zip(ys[:-1], ys[1:]):\
+        ax.annotate(\
+            "",\
+            xy=(0.5, y2 + 0.07),\
+            xytext=(0.5, y1 - 0.07),\
+            arrowprops=dict(arrowstyle="->", lw=1.5),\
+        )\
+\
+    ax.set_title("Mechanistic summary")\
+    add_panel_label(ax, "F")\
+\
+# ============================================================\
+# MAIN FIGURE\
+# ============================================================\
+\
+def make_figure3_pub(model_ctrl, env_ctrl, model_fty, env_fty,\
+                     n_episodes=50, max_steps=None, figsize=(7.2, 5.4)):\
+    ctrl_results = collect_condition(model_ctrl, env_ctrl, n_episodes=n_episodes, max_steps=max_steps)\
+    fty_results = collect_condition(model_fty, env_fty, n_episodes=n_episodes, max_steps=max_steps)\
+\
+    fig, axes = plt.subplots(2, 3, figsize=figsize)\
+\
+    plot_A(axes[0, 0], ctrl_results, fty_results)\
+    plot_B(axes[0, 1], ctrl_results, fty_results)\
+    plot_C(axes[0, 2], ctrl_results, fty_results)\
+    plot_D(axes[1, 0], ctrl_results, fty_results)\
+    plot_E(axes[1, 1], ctrl_results, fty_results)\
+    plot_F(axes[1, 2])\
+\
+    plt.tight_layout(pad=1.2)\
+    return fig, \{"control": ctrl_results, "fty720": fty_results\}\
+\
+# ============================================================\
+# EXPORT\
+# ============================================================\
+\
+def save_figure(fig, filename="Supp_Figure1.tiff", dpi=600):\
+    fig.savefig(filename, dpi=dpi, bbox_inches="tight")\
+\
+# ============================================================\
+# EXAMPLE USAGE\
+# ============================================================\
+\
+fig, results = make_figure3_pub(\
+     model_ctrl=model_ctrl,\
+     env_ctrl=env_ctrl,\
+     model_fty=model_fty,\
+     env_fty=env_fty,\
+     n_episodes=50,\
+     max_steps=30\
+ )\
+save_figure(fig, \'93Supp_Figure1.tiff", dpi=600)\
+plt.show()\
+}

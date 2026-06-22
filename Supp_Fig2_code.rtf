@@ -1,0 +1,741 @@
+{\rtf1\ansi\ansicpg1252\cocoartf2868
+\cocoatextscaling0\cocoaplatform0{\fonttbl\f0\fswiss\fcharset0 Helvetica;}
+{\colortbl;\red255\green255\blue255;}
+{\*\expandedcolortbl;;}
+\paperw11900\paperh16840\margl1440\margr1440\vieww20900\viewh15160\viewkind0
+\pard\tx720\tx1440\tx2160\tx2880\tx3600\tx4320\tx5040\tx5760\tx6480\tx7200\tx7920\tx8640\pardirnatural\partightenfactor0
+
+\f0\fs24 \cf0 import numpy as np\
+import gymnasium as gym\
+from gymnasium import spaces\
+import matplotlib.pyplot as plt\
+from matplotlib import rcParams\
+from stable_baselines3 import PPO\
+\
+# ============================================================\
+# GLOBAL CONFIG\
+# ============================================================\
+\
+SEED = 42\
+MAX_CELLS = 256\
+TRAIN_TIMESTEPS = 30000\
+EVAL_EPISODES = 60\
+MAX_STEPS = 30\
+\
+# ---- Locations ----\
+LOC_LN = 0\
+LOC_BLOOD = 1\
+LOC_TISSUE = 2\
+\
+# ---- Activation / fate ----\
+ACT_NAIVE = 0\
+ACT_EFFECTOR = 1\
+ACT_CM = 2\
+ACT_EM = 3\
+\
+# ---- Action encoding ----\
+ACT_STAY = 0\
+ACT_TO_LN = 1\
+ACT_TO_BLOOD = 2\
+ACT_TO_TISSUE = 3\
+\
+# ============================================================\
+# STYLE\
+# ============================================================\
+\
+rcParams.update(\{\
+    "font.family": "sans-serif",\
+    "font.sans-serif": ["Arial", "Helvetica", "DejaVu Sans"],\
+    "font.size": 9,\
+    "axes.linewidth": 1.0,\
+    "axes.titlesize": 10,\
+    "axes.labelsize": 9,\
+    "xtick.labelsize": 8,\
+    "ytick.labelsize": 8,\
+    "legend.fontsize": 8,\
+\})\
+\
+# ============================================================\
+# ENVIRONMENT\
+# Observation includes receptor state:\
+# [location, activation, age, CCR7, S1PR1, CXCR3]\
+# Plus global vector: [antigen, fty720, reward_on]\
+# ============================================================\
+\
+class LymphocyteEnvDict(gym.Env):\
+    metadata = \{"render_modes": []\}\
+\
+    def __init__(self, fty720=False, reward_on=True, max_steps=30, seed=42):\
+        super().__init__()\
+        self.fty720 = fty720\
+        self.reward_on = reward_on\
+        self.max_steps = max_steps\
+        self.base_seed = seed\
+        self.rng = np.random.default_rng(seed)\
+\
+        # [loc, act, age, ccr7, s1pr1, cxcr3]\
+        self.cell_dim = 6\
+\
+        self.observation_space = spaces.Dict(\{\
+            "cells": spaces.Box(\
+                low=0.0,\
+                high=10.0,\
+                shape=(MAX_CELLS, self.cell_dim),\
+                dtype=np.float32\
+            ),\
+            "global": spaces.Box(\
+                low=0.0,\
+                high=1.0,\
+                shape=(3,),\
+                dtype=np.float32\
+            )\
+        \})\
+\
+        self.action_space = spaces.MultiDiscrete([4] * MAX_CELLS)\
+\
+        self.cells = None\
+        self.antigen = None\
+        self.t = 0\
+\
+    def _init_receptors(self, act, loc):\
+        if act == ACT_NAIVE:\
+            ccr7 = 1.0\
+            s1pr1 = 0.6\
+            cxcr3 = 0.1\
+        elif act == ACT_EFFECTOR:\
+            ccr7 = 0.2\
+            s1pr1 = 0.4\
+            cxcr3 = 1.0\
+        elif act == ACT_CM:\
+            ccr7 = 1.0\
+            s1pr1 = 0.5\
+            cxcr3 = 0.2\
+        else:\
+            ccr7 = 0.2\
+            s1pr1 = 0.3\
+            cxcr3 = 1.0\
+\
+        return [float(loc), float(act), 0.0, ccr7, s1pr1, cxcr3]\
+\
+    def _update_receptors(self, loc, act, age, ccr7, s1pr1, cxcr3):\
+        if act == ACT_NAIVE:\
+            ccr7 = min(1.0, ccr7 + 0.05)\
+            s1pr1 = min(1.0, s1pr1 + 0.02)\
+            cxcr3 = max(0.0, cxcr3 - 0.02)\
+\
+        elif act == ACT_EFFECTOR:\
+            ccr7 = max(0.0, ccr7 - 0.05)\
+            cxcr3 = min(1.0, cxcr3 + 0.05)\
+            s1pr1 = max(0.0, min(1.0, s1pr1))\
+\
+        elif act == ACT_CM:\
+            ccr7 = min(1.0, ccr7 + 0.03)\
+            s1pr1 = min(1.0, s1pr1 + 0.01)\
+            cxcr3 = max(0.0, cxcr3 - 0.03)\
+\
+        elif act == ACT_EM:\
+            ccr7 = max(0.0, ccr7 - 0.03)\
+            cxcr3 = min(1.0, cxcr3 + 0.02)\
+            s1pr1 = max(0.0, s1pr1 - 0.01)\
+\
+        if self.fty720:\
+            s1pr1 = min(s1pr1, 0.15)\
+\
+        return ccr7, s1pr1, cxcr3\
+\
+    def reset(self, seed=None, options=None):\
+        super().reset(seed=seed)\
+\
+        if seed is not None:\
+            self.rng = np.random.default_rng(seed)\
+\
+        self.t = 0\
+        self.antigen = int(self.rng.choice([0, 1], p=[0.35, 0.65]))\
+        self.cells = [self._init_receptors(ACT_NAIVE, LOC_LN)]\
+\
+        return self._get_obs(), \{\}\
+\
+    def _get_obs(self):\
+        obs_cells = np.zeros((MAX_CELLS, self.cell_dim), dtype=np.float32)\
+        for i, c in enumerate(self.cells[:MAX_CELLS]):\
+            obs_cells[i] = np.asarray(c, dtype=np.float32)\
+\
+        obs_global = np.array([\
+            float(self.antigen),\
+            float(int(self.fty720)),\
+            float(int(self.reward_on))\
+        ], dtype=np.float32)\
+\
+        return \{"cells": obs_cells, "global": obs_global\}\
+\
+    def step(self, actions):\
+        total_reward = 0.0\
+        new_cells = []\
+\
+        n_active = min(len(self.cells), MAX_CELLS)\
+\
+        for i in range(n_active):\
+            loc, act, age, ccr7, s1pr1, cxcr3 = self.cells[i]\
+            loc = int(loc)\
+            act = int(act)\
+            action = int(actions[i])\
+\
+            prev_act = act\
+\
+            # migration\
+            if action == ACT_TO_LN:\
+                if self.rng.random() < (0.25 + 0.65 * ccr7):\
+                    loc = LOC_LN\
+\
+            elif action == ACT_TO_BLOOD:\
+                if loc == LOC_LN:\
+                    if self.fty720:\
+                        loc = LOC_LN\
+                    else:\
+                        if self.rng.random() < (0.20 + 0.70 * s1pr1):\
+                            loc = LOC_BLOOD\
+                else:\
+                    loc = LOC_BLOOD\
+\
+            elif action == ACT_TO_TISSUE:\
+                if self.antigen == 1:\
+                    if self.rng.random() < (0.20 + 0.70 * cxcr3):\
+                        loc = LOC_TISSUE\
+                else:\
+                    if self.rng.random() < (0.05 + 0.25 * cxcr3):\
+                        loc = LOC_TISSUE\
+\
+            # activation\
+            if loc == LOC_LN and self.antigen == 1 and act == ACT_NAIVE:\
+                p_activate = 0.30 + 0.35 * ccr7\
+                if self.rng.random() < p_activate:\
+                    act = ACT_EFFECTOR\
+                    ccr7 = 0.2\
+                    s1pr1 = 0.4 if not self.fty720 else 0.1\
+                    cxcr3 = 1.0\
+                    if self.reward_on:\
+                        total_reward += 2.0\
+\
+            # expansion\
+            if act == ACT_EFFECTOR:\
+                p_expand = 0.55 if self.antigen == 1 else 0.10\
+                if self.rng.random() < p_expand:\
+                    daughter = [float(loc), float(ACT_EFFECTOR), 0.0, ccr7, s1pr1, cxcr3]\
+                    new_cells.append(daughter)\
+\
+            # effector function\
+            if act == ACT_EFFECTOR and loc == LOC_TISSUE and self.antigen == 1:\
+                if self.reward_on:\
+                    total_reward += 1.0\
+                    if self.t >= 5:\
+                        total_reward += 1.5\
+\
+            # antigen clearance\
+            if self.reward_on and total_reward > 5:\
+                self.antigen = 0\
+\
+            # contraction\
+            if act == ACT_EFFECTOR and self.antigen == 0:\
+                if loc == LOC_TISSUE:\
+                    act = ACT_EM\
+                    ccr7, s1pr1, cxcr3 = 0.2, 0.3, 1.0\
+                else:\
+                    act = ACT_CM\
+                    ccr7, s1pr1, cxcr3 = 1.0, 0.5, 0.2\
+\
+            # CM bonus\
+            if self.reward_on and prev_act != ACT_CM and act == ACT_CM:\
+                total_reward += 0.5\
+\
+            age += 1\
+            ccr7, s1pr1, cxcr3 = self._update_receptors(loc, act, age, ccr7, s1pr1, cxcr3)\
+\
+            self.cells[i] = [float(loc), float(act), float(age), float(ccr7), float(s1pr1), float(cxcr3)]\
+\
+        self.cells.extend(new_cells)\
+\
+        if len(self.cells) > MAX_CELLS:\
+            self.cells = self.cells[:MAX_CELLS]\
+\
+        self.t += 1\
+        terminated = self.t >= self.max_steps\
+        truncated = False\
+\
+        return self._get_obs(), float(total_reward), terminated, truncated, \{\}\
+\
+# ============================================================\
+# TRAINING\
+# ============================================================\
+\
+def make_env(fty720=False, reward_on=True, seed=42):\
+    return LymphocyteEnvDict(\
+        fty720=fty720,\
+        reward_on=reward_on,\
+        max_steps=MAX_STEPS,\
+        seed=seed\
+    )\
+\
+def train_ppo(env, seed=42, total_timesteps=30000):\
+    model = PPO(\
+        "MultiInputPolicy",\
+        env,\
+        verbose=0,\
+        seed=seed,\
+        n_steps=256,\
+        batch_size=64,\
+        learning_rate=3e-4,\
+        gamma=0.99,\
+        gae_lambda=0.95,\
+        clip_range=0.2,\
+        ent_coef=0.01,\
+    )\
+    model.learn(total_timesteps=total_timesteps)\
+    return model\
+\
+# ============================================================\
+# EVALUATION HELPERS\
+# ============================================================\
+\
+def sem(x):\
+    x = np.asarray(x, dtype=float)\
+    if len(x) <= 1:\
+        return 0.0\
+    return np.std(x, ddof=1) / np.sqrt(len(x))\
+\
+def pad_and_stack(arrays, pad_value=np.nan):\
+    max_len = max(len(a) for a in arrays)\
+    out = np.full((len(arrays), max_len), pad_value, dtype=float)\
+    for i, a in enumerate(arrays):\
+        out[i, :len(a)] = a\
+    return out\
+\
+def mean_sem_over_time(arrays):\
+    stacked = pad_and_stack(arrays, pad_value=np.nan)\
+    mean = np.nanmean(stacked, axis=0)\
+    n = np.sum(~np.isnan(stacked), axis=0)\
+    std = np.nanstd(stacked, axis=0, ddof=1)\
+    sem_vals = std / np.sqrt(np.maximum(n, 1))\
+    sem_vals[np.isnan(sem_vals)] = 0.0\
+    return mean, sem_vals\
+\
+def random_policy_action(rng):\
+    return rng.integers(0, 4, size=MAX_CELLS)\
+\
+def rollout_episode(env, model=None, random_policy=False, max_steps=None, seed=None):\
+    obs, _ = env.reset(seed=seed)\
+    terminated = False\
+    truncated = False\
+    t = 0\
+\
+    rewards = []\
+    cum_rewards = []\
+    tissue_fraction = []\
+    cm_fraction = []\
+    em_fraction = []\
+    loc_counts_over_time = []\
+    receptor_means_over_time = []\
+\
+    cumulative_reward = 0.0\
+    rng = np.random.default_rng(seed if seed is not None else SEED)\
+\
+    while not (terminated or truncated):\
+        if random_policy:\
+            action = random_policy_action(rng)\
+        else:\
+            action, _ = model.predict(obs, deterministic=True)\
+\
+        obs, reward, terminated, truncated, _ = env.step(action)\
+\
+        rewards.append(reward)\
+        cumulative_reward += reward\
+        cum_rewards.append(cumulative_reward)\
+\
+        counts = np.zeros(3, dtype=float)\
+        cm = 0\
+        em = 0\
+        receptor_vals = []\
+\
+        for cell in env.cells:\
+            loc = int(cell[0])\
+            act = int(cell[1])\
+            ccr7 = float(cell[3])\
+            s1pr1 = float(cell[4])\
+            cxcr3 = float(cell[5])\
+\
+            if 0 <= loc <= 2:\
+                counts[loc] += 1\
+            if act == ACT_CM:\
+                cm += 1\
+            elif act == ACT_EM:\
+                em += 1\
+\
+            receptor_vals.append([ccr7, s1pr1, cxcr3])\
+\
+        n_cells = max(len(env.cells), 1)\
+        tissue_fraction.append(counts[LOC_TISSUE] / n_cells)\
+        cm_fraction.append(cm / n_cells)\
+        em_fraction.append(em / n_cells)\
+        loc_counts_over_time.append(counts)\
+\
+        receptor_vals = np.asarray(receptor_vals, dtype=float)\
+        receptor_means_over_time.append(np.mean(receptor_vals, axis=0))\
+\
+        t += 1\
+        if max_steps is not None and t >= max_steps:\
+            break\
+\
+    return \{\
+        "total_reward": cumulative_reward,\
+        "rewards": np.asarray(rewards, dtype=float),\
+        "cum_rewards": np.asarray(cum_rewards, dtype=float),\
+        "tissue_fraction_over_time": np.asarray(tissue_fraction, dtype=float),\
+        "cm_fraction_over_time": np.asarray(cm_fraction, dtype=float),\
+        "em_fraction_over_time": np.asarray(em_fraction, dtype=float),\
+        "loc_counts_over_time": np.asarray(loc_counts_over_time, dtype=float),\
+        "receptor_means_over_time": np.asarray(receptor_means_over_time, dtype=float),\
+    \}\
+\
+def collect_condition(env_factory, model=None, n_episodes=60, random_policy=False, seed_offset=0):\
+    results = []\
+    for ep in range(n_episodes):\
+        env = env_factory()\
+        ep_seed = SEED + seed_offset + ep\
+        ep_result = rollout_episode(\
+            env,\
+            model=model,\
+            random_policy=random_policy,\
+            max_steps=MAX_STEPS,\
+            seed=ep_seed\
+        )\
+        results.append(ep_result)\
+    return results\
+\
+def mean_loc_distribution(results):\
+    all_counts = []\
+    for ep in results:\
+        counts = ep["loc_counts_over_time"]\
+        if len(counts) > 0:\
+            all_counts.append(np.mean(counts, axis=0))\
+    arr = np.asarray(all_counts, dtype=float)\
+    mean = np.mean(arr, axis=0)\
+    sem_vals = np.std(arr, axis=0, ddof=1) / np.sqrt(len(arr)) if len(arr) > 1 else np.zeros(3)\
+    return mean, sem_vals\
+\
+# ============================================================\
+# PANEL HELPERS\
+# ============================================================\
+\
+def add_panel_label(ax, label):\
+    ax.text(\
+        -0.16, 1.08, label,\
+        transform=ax.transAxes,\
+        fontsize=12,\
+        fontweight="bold",\
+        va="top",\
+        ha="right"\
+    )\
+\
+def clean_axis(ax):\
+    ax.spines["top"].set_visible(False)\
+    ax.spines["right"].set_visible(False)\
+\
+def extract_endpoint_cm_ratio(results):\
+    vals = []\
+    for ep in results:\
+        cm = ep["cm_fraction_over_time"][-1]\
+        em = ep["em_fraction_over_time"][-1]\
+        ratio = cm / (cm + em + 1e-8)\
+        vals.append(ratio)\
+    return np.asarray(vals, dtype=float)\
+\
+def extract_episode_receptor_means(results):\
+    vals = []\
+    for ep in results:\
+        vals.append(np.mean(ep["receptor_means_over_time"], axis=0))\
+    return np.asarray(vals, dtype=float)\
+\
+# ============================================================\
+# PANELS A-H\
+# ============================================================\
+\
+def plot_A(ax, ppo_results, noreward_results, random_results, label="A"):\
+    groups = [\
+        np.array([ep["total_reward"] for ep in ppo_results], dtype=float),\
+        np.array([ep["total_reward"] for ep in noreward_results], dtype=float),\
+        np.array([ep["total_reward"] for ep in random_results], dtype=float),\
+    ]\
+    means = [np.mean(g) for g in groups]\
+    sems = [sem(g) for g in groups]\
+    x = np.arange(3)\
+\
+    ax.bar(x, means, yerr=sems, capsize=4, width=0.7)\
+    ax.set_xticks(x)\
+    ax.set_xticklabels(["PPO", "No reward", "Random"], rotation=20)\
+    ax.set_ylabel("Cumulative reward")\
+    ax.set_title("Total reward")\
+    clean_axis(ax)\
+    add_panel_label(ax, label)\
+\
+def plot_B(ax, ppo_results, noreward_results, random_results, label="B"):\
+    conditions = [\
+        ("PPO", ppo_results),\
+        ("No reward", noreward_results),\
+        ("Random", random_results)\
+    ]\
+    for name, results in conditions:\
+        mean_curve, sem_curve = mean_sem_over_time([ep["cum_rewards"] for ep in results])\
+        x = np.arange(len(mean_curve))\
+        ax.plot(x, mean_curve, linewidth=2.0, label=name)\
+        ax.fill_between(x, mean_curve - sem_curve, mean_curve + sem_curve, alpha=0.2)\
+    ax.set_xlabel("Time")\
+    ax.set_ylabel("Cumulative reward")\
+    ax.set_title("Reward accumulation")\
+    ax.legend(frameon=False)\
+    clean_axis(ax)\
+    add_panel_label(ax, label)\
+\
+def plot_C(ax, ppo_results, noreward_results, random_results, label="C"):\
+    conds = [ppo_results, noreward_results, random_results]\
+    labels = ["PPO", "No reward", "Random"]\
+    x = np.arange(3)\
+    w = 0.22\
+\
+    for idx, results in enumerate(conds):\
+        mean, semv = mean_loc_distribution(results)\
+        frac = mean / np.sum(mean) if np.sum(mean) > 0 else mean\
+        frac_sem = semv / np.sum(mean) if np.sum(mean) > 0 else semv\
+        ax.bar(x + (idx - 1) * w, frac, yerr=frac_sem, capsize=3, width=w, label=labels[idx])\
+\
+    ax.set_xticks(x)\
+    ax.set_xticklabels(["LN", "Blood", "Tissue"])\
+    ax.set_ylabel("Fraction of cells")\
+    ax.set_ylim(0, 1)\
+    ax.set_title("Spatial distribution")\
+    ax.legend(frameon=False)\
+    clean_axis(ax)\
+    add_panel_label(ax, label)\
+\
+def plot_D(ax, ppo_results, noreward_results, random_results, label="D"):\
+    conditions = [\
+        ("PPO", ppo_results),\
+        ("No reward", noreward_results),\
+        ("Random", random_results)\
+    ]\
+    for name, results in conditions:\
+        mean_curve, sem_curve = mean_sem_over_time([ep["tissue_fraction_over_time"] for ep in results])\
+        x = np.arange(len(mean_curve))\
+        ax.plot(x, mean_curve, linewidth=2.0, label=name)\
+        ax.fill_between(x, mean_curve - sem_curve, mean_curve + sem_curve, alpha=0.2)\
+    ax.set_xlabel("Time")\
+    ax.set_ylabel("Tissue-localized fraction")\
+    ax.set_ylim(0, 1)\
+    ax.set_title("Tissue trafficking")\
+    ax.legend(frameon=False)\
+    clean_axis(ax)\
+    add_panel_label(ax, label)\
+\
+def plot_E(ax, ppo_results, noreward_results, random_results, label="E"):\
+    conds = [ppo_results, noreward_results, random_results]\
+    labels = ["PPO", "No reward", "Random"]\
+    receptor_names = ["CCR7", "S1PR1", "CXCR3"]\
+    x = np.arange(3)\
+    w = 0.22\
+\
+    for idx, results in enumerate(conds):\
+        vals = extract_episode_receptor_means(results)\
+        means = np.mean(vals, axis=0)\
+        sems = np.std(vals, axis=0, ddof=1) / np.sqrt(len(vals)) if len(vals) > 1 else np.zeros(3)\
+        ax.bar(x + (idx - 1) * w, means, yerr=sems, capsize=3, width=w, label=labels[idx])\
+\
+    ax.set_xticks(x)\
+    ax.set_xticklabels(receptor_names)\
+    ax.set_ylabel("Mean receptor level")\
+    ax.set_ylim(0, 1.1)\
+    ax.set_title("Receptor-state usage")\
+    ax.legend(frameon=False)\
+    clean_axis(ax)\
+    add_panel_label(ax, label)\
+\
+def plot_F(ax, ppo_results, noreward_results, random_results, label="F"):\
+    conditions = [\
+        ("PPO", ppo_results),\
+        ("No reward", noreward_results),\
+        ("Random", random_results)\
+    ]\
+    for name, results in conditions:\
+        mean_curve, sem_curve = mean_sem_over_time([ep["cm_fraction_over_time"] for ep in results])\
+        x = np.arange(len(mean_curve))\
+        ax.plot(x, mean_curve, linewidth=2.0, label=name)\
+        ax.fill_between(x, mean_curve - sem_curve, mean_curve + sem_curve, alpha=0.2)\
+    ax.set_xlabel("Time")\
+    ax.set_ylabel("CM fraction")\
+    ax.set_ylim(0, 1)\
+    ax.set_title("Central-memory dynamics")\
+    ax.legend(frameon=False)\
+    clean_axis(ax)\
+    add_panel_label(ax, label)\
+\
+def plot_G(ax, ppo_results, noreward_results, random_results, label="G"):\
+    conditions = [\
+        ("PPO", ppo_results),\
+        ("No reward", noreward_results),\
+        ("Random", random_results)\
+    ]\
+    for name, results in conditions:\
+        mean_curve, sem_curve = mean_sem_over_time([ep["em_fraction_over_time"] for ep in results])\
+        x = np.arange(len(mean_curve))\
+        ax.plot(x, mean_curve, linewidth=2.0, label=name)\
+        ax.fill_between(x, mean_curve - sem_curve, mean_curve + sem_curve, alpha=0.2)\
+    ax.set_xlabel("Time")\
+    ax.set_ylabel("EM fraction")\
+    ax.set_ylim(0, 1)\
+    ax.set_title("Effector-memory dynamics")\
+    ax.legend(frameon=False)\
+    clean_axis(ax)\
+    add_panel_label(ax, label)\
+\
+def plot_H(ax, ppo_results, noreward_results, random_results, label="H"):\
+    ppo_ratio = extract_endpoint_cm_ratio(ppo_results)\
+    noreward_ratio = extract_endpoint_cm_ratio(noreward_results)\
+    random_ratio = extract_endpoint_cm_ratio(random_results)\
+\
+    groups = [ppo_ratio, noreward_ratio, random_ratio]\
+    means = [np.mean(g) for g in groups]\
+    sems = [sem(g) for g in groups]\
+    x = np.arange(3)\
+\
+    ax.bar(x, means, yerr=sems, capsize=4, width=0.7)\
+\
+    rng = np.random.default_rng(123)\
+    for i, g in enumerate(groups):\
+        ax.scatter(np.full(len(g), i) + rng.normal(0, 0.04, len(g)), g, s=16, alpha=0.6)\
+\
+    ax.set_xticks(x)\
+    ax.set_xticklabels(["PPO", "No reward", "Random"], rotation=20)\
+    ax.set_ylabel("CM / (CM + EM)")\
+    ax.set_ylim(0, 1.05)\
+    ax.set_title("Endpoint memory bias")\
+    clean_axis(ax)\
+    add_panel_label(ax, label)\
+\
+# ============================================================\
+# PAIRED FIGURE 4\
+# ============================================================\
+\
+def plot_row(axes_row, ppo_results, noreward_results, random_results, labels):\
+    plot_A(axes_row[0], ppo_results, noreward_results, random_results, label=labels[0])\
+    plot_B(axes_row[1], ppo_results, noreward_results, random_results, label=labels[1])\
+    plot_C(axes_row[2], ppo_results, noreward_results, random_results, label=labels[2])\
+    plot_D(axes_row[3], ppo_results, noreward_results, random_results, label=labels[3])\
+    plot_E(axes_row[4], ppo_results, noreward_results, random_results, label=labels[4])\
+    plot_F(axes_row[5], ppo_results, noreward_results, random_results, label=labels[5])\
+    plot_G(axes_row[6], ppo_results, noreward_results, random_results, label=labels[6])\
+    plot_H(axes_row[7], ppo_results, noreward_results, random_results, label=labels[7])\
+\
+def make_paired_figure4(\
+    ctrl_ppo, ctrl_nr, ctrl_rand,\
+    fty_ppo, fty_nr, fty_rand,\
+    figsize=(20, 6.8)\
+):\
+    fig, axes = plt.subplots(2, 8, figsize=figsize)\
+\
+    # Top row: Control\
+    plot_row(\
+        axes[0],\
+        ctrl_ppo, ctrl_nr, ctrl_rand,\
+        labels=["A", "B", "C", "D", "E", "F", "G", "H"]\
+    )\
+\
+    # Bottom row: FTY720\
+    plot_row(\
+        axes[1],\
+        fty_ppo, fty_nr, fty_rand,\
+        labels=["I", "J", "K", "L", "M", "N", "O", "P"]\
+    )\
+\
+    fig.text(0.5, 0.98, "Control", ha="center", va="top", fontsize=14, fontweight="bold")\
+    fig.text(0.5, 0.49, "FTY720", ha="center", va="top", fontsize=14, fontweight="bold")\
+\
+    plt.tight_layout(rect=[0.02, 0.02, 0.98, 0.95], pad=1.2)\
+    return fig\
+\
+# ============================================================\
+# TRAIN ALL CONDITIONS\
+# ============================================================\
+\
+# ---- Control ----\
+env_ctrl_ppo = make_env(fty720=False, reward_on=True, seed=SEED)\
+model_ctrl_ppo = train_ppo(env_ctrl_ppo, seed=SEED, total_timesteps=TRAIN_TIMESTEPS)\
+\
+env_ctrl_nr = make_env(fty720=False, reward_on=False, seed=SEED)\
+model_ctrl_nr = train_ppo(env_ctrl_nr, seed=SEED, total_timesteps=TRAIN_TIMESTEPS)\
+\
+# ---- FTY720 ----\
+env_fty_ppo = make_env(fty720=True, reward_on=True, seed=SEED)\
+model_fty_ppo = train_ppo(env_fty_ppo, seed=SEED, total_timesteps=TRAIN_TIMESTEPS)\
+\
+env_fty_nr = make_env(fty720=True, reward_on=False, seed=SEED)\
+model_fty_nr = train_ppo(env_fty_nr, seed=SEED, total_timesteps=TRAIN_TIMESTEPS)\
+\
+# ============================================================\
+# EVALUATION\
+# ============================================================\
+\
+# Control\
+ctrl_ppo_results = collect_condition(\
+    lambda: make_env(fty720=False, reward_on=True, seed=SEED),\
+    model=model_ctrl_ppo,\
+    n_episodes=EVAL_EPISODES,\
+    random_policy=False,\
+    seed_offset=0\
+)\
+ctrl_nr_results = collect_condition(\
+    lambda: make_env(fty720=False, reward_on=False, seed=SEED),\
+    model=model_ctrl_nr,\
+    n_episodes=EVAL_EPISODES,\
+    random_policy=False,\
+    seed_offset=1000\
+)\
+ctrl_rand_results = collect_condition(\
+    lambda: make_env(fty720=False, reward_on=True, seed=SEED),\
+    model=None,\
+    n_episodes=EVAL_EPISODES,\
+    random_policy=True,\
+    seed_offset=2000\
+)\
+\
+# FTY720\
+fty_ppo_results = collect_condition(\
+    lambda: make_env(fty720=True, reward_on=True, seed=SEED),\
+    model=model_fty_ppo,\
+    n_episodes=EVAL_EPISODES,\
+    random_policy=False,\
+    seed_offset=3000\
+)\
+fty_nr_results = collect_condition(\
+    lambda: make_env(fty720=True, reward_on=False, seed=SEED),\
+    model=model_fty_nr,\
+    n_episodes=EVAL_EPISODES,\
+    random_policy=False,\
+    seed_offset=4000\
+)\
+fty_rand_results = collect_condition(\
+    lambda: make_env(fty720=True, reward_on=True, seed=SEED),\
+    model=None,\
+    n_episodes=EVAL_EPISODES,\
+    random_policy=True,\
+    seed_offset=5000\
+)\
+\
+# ============================================================\
+# MAKE + SAVE FIGURE\
+# ============================================================\
+\
+fig4_paired = make_paired_figure4(\
+    ctrl_ppo_results, ctrl_nr_results, ctrl_rand_results,\
+    fty_ppo_results, fty_nr_results, fty_rand_results,\
+    figsize=(20, 6.8)\
+)\
+\
+fig4_paired.savefig(\'93S_Fig2_paired_control_vs_FTY720.tiff", dpi=600, bbox_inches="tight")\
+plt.show()}
